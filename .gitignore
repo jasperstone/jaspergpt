@@ -416,3 +416,10 @@ FodyWeavers.xsd
 *.msix
 *.msm
 *.msp
+
+# Data files used for training
+data/
+# Python virtual environments
+.venv/
+# Models
+models/

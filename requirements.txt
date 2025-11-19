@@ -1,0 +1,9 @@
+intel-extension-for-tensorflow==2.15.0
+tensorflow==2.15.0
+transformers[tf]==4.44.2
+datasets==3.1.0
+accelerate==0.34.2
+huggingface_hub==0.26.2
+tensorboard==2.15.2
+sentencepiece==0.2.0
+evaluate==0.4.2
