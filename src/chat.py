@@ -1,4 +1,24 @@
-"""Simple CLI chat loop for interacting with a fine-tuned GPT-style model."""
+"""CLI chat loop for interacting with a fine-tuned causal language model.
+
+This module provides a small interactive loop for running autoregressive
+generation with a fine-tuned GPT-style model saved by `train.py`.
+
+Important ML/AI notes included here:
+
+- Causal generation semantics: GPT-style models are trained to predict the next
+    token given previous tokens. During inference we build a single prompt that
+    contains conversation turns and ask the model to continue with the assistant
+    reply. The tokenizer's `eos_token` is used as `pad_token` for causal models
+    when no explicit pad token exists — this avoids unexpected token ids in
+    padded batches and keeps generation endpoints well-defined.
+- Decoding choices: `temperature` controls randomness (temperature=0 -> greedy),
+    `top_k` restricts sampling to the top-K logits at each step. We enable
+    sampling (`do_sample`) when `temperature > 0` so deterministic runs remain
+    reproducible.
+- Prompt formatting and history: We keep a small number of prior turns in the
+    prompt to provide context while bounding prompt length to avoid large memory
+    / compute during generation.
+"""
 from __future__ import annotations
 
 import argparse

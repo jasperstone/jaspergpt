@@ -1,7 +1,26 @@
 """Fine-tune a GPT-style causal language model on the EmpatheticDialogues dataset.
 
-This script uses TensorFlow-backed Hugging Face models so it can leverage Intel GPUs
-through intel-extension-for-tensorflow when available.
+This script implements the core ML workflow for a causal language model (GPT-2
+style) using TensorFlow and Hugging Face Transformers. It focuses on the parts
+that impact training memory and generation behaviour:
+
+- Tokenization and example shaping: `build_text` converts a dataset example
+    into a single prompt+response string that the tokenizer converts to input
+    ids. We intentionally use `padding=False` during tokenization and rely on
+    a data collator to batch and pad examples on-the-fly; this reduces wasted
+    activation memory when sequences are variable-length.
+- Data pipeline: `create_tf_dataset` converts a Hugging Face `Dataset` into a
+    `tf.data.Dataset` suitable for Keras training while keeping the pipeline
+    non-deterministic for performance. It maps the collated tensors into a
+    (features, labels) pair structure used by `model.fit`.
+- Mixed precision: the `--mixed-precision` flag allows enabling bfloat16 or
+    float16 policies. mixed_bfloat16 is recommended for Intel XPUs to reduce
+    activation memory while preserving numeric stability for many transformers
+    ops.
+
+Because Intel GPU memory is constrained on some machines, this script keeps
+defaults conservative (small batch sizes, truncated `--max-length`) and adds
+command-line knobs so you can trade speed for memory usage.
 """
 from __future__ import annotations
 
@@ -131,6 +150,16 @@ def ensure_output_dir(path: str) -> Path:
 
 
 def maybe_configure_mixed_precision(policy: str) -> None:
+    """Enable a Keras mixed precision policy when requested.
+
+    Mixed precision moves many activation tensors to lower precision (bfloat16
+    or float16) which lowers memory pressure and can increase throughput on
+    supported hardware. On Intel XPUs `mixed_bfloat16` is the usual recommendation
+    because bfloat16 keeps a wide exponent range which helps model stability.
+
+    If the platform does not support the requested policy, the call is safe to
+    fail and we log a warning — training will continue in full precision.
+    """
     if policy == "none":
         return
 
@@ -226,6 +255,12 @@ def build_text(example: Dict[str, str]) -> str:
 def tokenize_dataset(dataset: Dataset, tokenizer, max_length: int) -> Dataset:
     logger.info("Tokenizing %d samples…", len(dataset))
 
+    # We tokenize in batches to leverage vectorized tokenizer codepaths. Note
+    # we explicitly set `padding=False` — this keeps tokenized sequences
+    # variable-length which reduces memory use when examples are short or
+    # heterogeneous. Padding is performed later by the `DataCollatorForLanguageModeling`
+    # as part of the TF batching step so that each batch is padded only to the
+    # longest example in that batch (dynamic padding).
     def tokenize_batch(batch: Dict[str, List[str]]) -> Dict[str, List[List[int]]]:
         batch_size = len(batch["utterance"])
         texts = []
@@ -249,6 +284,11 @@ def tokenize_dataset(dataset: Dataset, tokenizer, max_length: int) -> Dataset:
 
 
 def create_tf_dataset(tokenized: Dataset, data_collator, batch_size: int, shuffle_buffer: int):
+    # Convert the Hugging Face `Dataset` to a `tf.data.Dataset`. `to_tf_dataset`
+    # accepts a `collate_fn` which is our Hugging Face `DataCollatorForLanguageModeling`.
+    # The collator pads each batch to the length of the longest sequence in the batch
+    # (dynamic padding) and prepares `labels` for causal LM training where labels
+    # are the same as `input_ids` (shift handled by the model's loss logic).
     base_dataset = tokenized.to_tf_dataset(
         columns=["input_ids", "attention_mask", "labels"],
         shuffle=False,
@@ -256,6 +296,8 @@ def create_tf_dataset(tokenized: Dataset, data_collator, batch_size: int, shuffl
         collate_fn=data_collator,
     )
 
+    # Keras expects `(features, labels)` pairs. We build a feature dict containing
+    # the tensors the model needs and return the labels separately.
     def split_features_labels(features):
         labels = features["labels"]
         feature_dict = {
@@ -266,6 +308,8 @@ def create_tf_dataset(tokenized: Dataset, data_collator, batch_size: int, shuffl
 
     tf_dataset = base_dataset.map(split_features_labels)
 
+    # For training throughput we allow non-deterministic ordering and shuffle
+    # the dataset to avoid overfitting to input order.
     options = tf.data.Options()
     options.experimental_deterministic = False
     tf_dataset = tf_dataset.with_options(options)
